@@ -1,7 +1,8 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::{env, fs};
 
-pub fn expand(cwd: &PathBuf, args: &[&str]) -> Vec<String> {
+pub fn expand(cwd: &PathBuf, args: &[&str], vars: &HashMap<String, String>) -> Vec<String> {
     let mut result = Vec::new();
     for arg in args {
         if *arg == "." {
@@ -11,6 +12,8 @@ pub fn expand(cwd: &PathBuf, args: &[&str]) -> Vec<String> {
                 Ok(home) => result.push(arg.replacen('~', &home, 1)),
                 Err(_) => result.push(arg.to_string()), // no HOME: keep `~` literal
             }
+        } else if let Some(name) = arg.strip_prefix('$') {
+            result.push(get_variable(name, vars));
         } else if arg.contains('*') {
             let found = glob(cwd, arg);
             if found.is_empty() {
@@ -23,6 +26,16 @@ pub fn expand(cwd: &PathBuf, args: &[&str]) -> Vec<String> {
         }
     }
     return result
+}
+
+fn get_variable(name: &str, vars: &HashMap<String, String>) -> String {
+    match vars.get(name) {
+        Some(value) => value.clone(),
+        None => match env::var(name) {
+            Ok(value) => value,
+            Err(_) => String::new(),
+        },
+    }
 }
 
 fn glob(cwd: &PathBuf, pattern: &str) -> Vec<String> {

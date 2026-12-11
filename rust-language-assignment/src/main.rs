@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::process::{self, Command};
+use std::process;
 use std::{env, fs};
 
 use rustyline::Editor;
@@ -11,8 +11,10 @@ use rustyline::history::DefaultHistory;
 
 mod expand;
 mod helper;
+mod parser;
 use expand::expand;
 use helper::ShellHelper;
+use parser::{Command, parse_line};
 
 fn main()  {
     let mut cwd: PathBuf = match env::current_dir() {
@@ -23,6 +25,7 @@ fn main()  {
         }
     };
     let mut aliases: HashMap<String, String> = HashMap::new();
+    let mut vars: HashMap<String, String> = HashMap::new();
 
     let mut rl: Editor<ShellHelper, DefaultHistory> = match Editor::new() {
         Ok(rl) => rl,
@@ -66,10 +69,17 @@ fn main()  {
             println!("shell: cannot save history: {e}");
         }
 
+        let chains = match parse_line(input) {
+            Ok(chains) => chains,
+            Err(e) => {
+                println!("shell: {e}");
+                continue;
+            }
+        };
         // `a ; b` runs both, `a && b` runs b only if a succeeded
-        for group in input.split(';') {
-            for command in group.split("&&") {
-                if !run_command(command, &mut cwd, &mut aliases) {
+        for chain in chains {
+            for command in chain {
+                if !run_command(command, &mut cwd, &mut aliases, &mut vars) {
                     break;
                 }
             }
@@ -78,23 +88,31 @@ fn main()  {
 }
 
 // runs one command and returns whether it succeeded
-fn run_command(command: &str, cwd: &mut PathBuf, aliases: &mut HashMap<String, String>) -> bool {
-    let line = replace_alias(command, aliases);
-    let mut parts = line.split_whitespace();
-    let cmd = match parts.next() {
-        Some(cmd) => cmd,
-        None => return true, // empty command, e.g. after a trailing `;`
-    };
-    let args: Vec<&str> = parts.collect();
+fn run_command(
+    command: Command,
+    cwd: &mut PathBuf,
+    aliases: &mut HashMap<String, String>,
+    vars: &mut HashMap<String, String>,
+) -> bool {
+    let words = replace_alias(command.args, aliases);
+    if words.is_empty() {
+        return true;
+    }
+    if words.len() == 1 && set_variable(&words[0], vars) {
+        return true;
+    }
+    let cmd = words[0].as_str();
+    let args: Vec<&str> = words[1..].iter().map(|s| s.as_str()).collect();
 
     // alias gets its args before expansion, so `alias x=ls *` keeps the `*`
     if cmd == "alias" {
         return alias(aliases, &args);
     }
 
-    let expanded = expand(cwd, &args);
+    let expanded = expand(cwd, &args, vars);
     let args: Vec<&str> = expanded.iter().map(|s| s.as_str()).collect();
-    let (args, stdout, stderr) = parse_redirects(&args);
+    let stdout = command.stdout.as_deref();
+    let stderr = command.stderr.as_deref();
 
     match cmd {
         "exit" => process::exit(0),
@@ -106,41 +124,34 @@ fn run_command(command: &str, cwd: &mut PathBuf, aliases: &mut HashMap<String, S
 }
 
 // if the first word is an alias, swap it for its value: `ll src` -> `ls -a src`
-fn replace_alias(command: &str, aliases: &HashMap<String, String>) -> String {
-    let command = command.trim();
-    let (first, rest) = match command.split_once(' ') {
-        Some((first, rest)) => (first, rest),
-        None => (command, ""),
-    };
-    match aliases.get(first) {
-        Some(value) => format!("{value} {rest}"),
-        None => command.to_string(),
+fn replace_alias(words: Vec<String>, aliases: &HashMap<String, String>) -> Vec<String> {
+    if words.is_empty() {
+        return words;
+    }
+    match aliases.get(&words[0]) {
+        Some(value) => {
+            let mut result = Vec::new();
+            for word in value.split_whitespace() {
+                result.push(word.to_string());
+            }
+            for word in &words[1..] {
+                result.push(word.clone());
+            }
+            result
+        }
+        None => words,
     }
 }
 
-// takes `> file` and `2> file` out of the args and returns the file names
-fn parse_redirects<'a>(args: &[&'a str]) -> (Vec<&'a str>, Option<&'a str>, Option<&'a str>) {
-    let mut rest = Vec::new();
-    let mut stdout = None;
-    let mut stderr = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i] {
-            ">" => {
-                stdout = args.get(i + 1).copied();
-                i += 2;
-            }
-            "2>" => {
-                stderr = args.get(i + 1).copied();
-                i += 2;
-            }
-            arg => {
-                rest.push(arg);
-                i += 1;
-            }
+// `name=value` sets a variable
+fn set_variable(word: &str, vars: &mut HashMap<String, String>) -> bool {
+    match word.split_once('=') {
+        Some((name, value)) if !name.is_empty() => {
+            vars.insert(name.to_string(), value.to_string());
+            true
         }
+        _ => false,
     }
-    (rest, stdout, stderr)
 }
 
 // the file after `>` if there is one, otherwise the terminal
@@ -158,7 +169,7 @@ fn open_output(cwd: &PathBuf, stdout: Option<&str>) -> Option<Box<dyn Write>> {
 }
 
 fn run_external(cwd: &PathBuf, cmd: &str, args: &[&str], stdout: Option<&str>, stderr: Option<&str>) -> bool {
-    let mut command = Command::new(cmd);
+    let mut command = process::Command::new(cmd);
     command.args(args).current_dir(cwd);
 
     if let Some(name) = stdout {

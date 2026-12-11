@@ -1,0 +1,10 @@
+WHITESPACE = _{ " " | "\t" }
+
+line    = _{ SOI ~ chain? ~ (";" ~ chain?)* ~ EOI }
+chain   = { command ~ ("&&" ~ command)* }
+command = { (stderr_to | stdout_to | word)+ }
+
+stderr_to = { "2>" ~ word }
+stdout_to = { ">" ~ word }
+
+word = @{ ("\"" ~ (!"\"" ~ ANY)* ~ "\"" | !(" " | "\t" | ";" | "&&" | ">" | "\"") ~ ANY)+ }
